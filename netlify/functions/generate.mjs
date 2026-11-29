@@ -3,248 +3,391 @@ import {
   admin,
   userFrom,
   json,
-  consume,
+  parse,
   plans,
   planOf,
+  consume,
   kimi,
   safeJson
 } from './_shared.mjs';
 
-export default async function handler(request) {
-  if (request.method !== 'POST') {
-    return json(405, { error: 'Method not allowed' });
-  }
+import { FieldValue } from 'firebase-admin/firestore';
+import { renderWebsite } from './_renderer.mjs';
+import { saveSiteFiles } from './_site-files.mjs';
 
-  try {
-    const u = await userFrom(request);
-    const d = await request.json();
-    const { db } = admin();
+const MAX_ASSETS = 30;
+const MAX_IMAGE_INPUTS = 3;
 
-    for (const k of ['businessName', 'category', 'description']) {
-      if (
-        typeof d[k] !== 'string' ||
-        d[k].trim().length < (k === 'description' ? 10 : 2)
-      ) {
-        throw new Error(`Please provide a valid ${k}.`);
-      }
-    }
-
-    if (!Array.isArray(d.pages) || !d.pages.length) {
-      throw new Error('Choose at least one page.');
-    }
-
-    const user = await db.collection('users').doc(u.uid).get();
-    const plan = planOf(user.data()?.plan);
-
-    const refs = d.referenceImageUrls || [];
-    const assets = d.assets || [];
-
-    if (!Array.isArray(refs) || !Array.isArray(assets)) {
-      throw new Error('Invalid image data.');
-    }
-
-    if (refs.length > plans[plan].referenceImages) {
-      throw new Error(
-        `${plan} allows up to ${plans[plan].referenceImages} reference images.`
-      );
-    }
-
-    if (assets.length > 30) {
-      throw new Error('Maximum 30 business images.');
-    }
-
-    for (const a of assets) {
-      if (!a || typeof a.url !== 'string') {
-        throw new Error('Invalid business image.');
-      }
-
-      const url = new URL(a.url);
-
-      if (
-        url.protocol !== 'https:' ||
-        url.hostname !== 'firebasestorage.googleapis.com' ||
-        !decodeURIComponent(url.pathname).includes(
-          `/users/${u.uid}/assets/`
-        )
-      ) {
-        throw new Error(
-          'An uploaded image does not belong to this account.'
-        );
-      }
-    }
-
-    for (const urlValue of refs) {
-      if (typeof urlValue !== 'string') {
-        throw new Error('Invalid reference image.');
-      }
-
-      const url = new URL(urlValue);
-
-      if (
-        url.protocol !== 'https:' ||
-        url.hostname !== 'firebasestorage.googleapis.com' ||
-        !decodeURIComponent(url.pathname).includes(
-          `/users/${u.uid}/`
-        )
-      ) {
-        throw new Error(
-          'A reference image does not belong to this account.'
-        );
-      }
-    }
-
-    // Preserve every business image and its placement instructions.
-    const assetInstructions = assets.map((a, i) => ({
-      number: i + 1,
-      name: a.name || '',
-      placement: a.placement || '',
-      description: a.description || '',
-      notes: a.notes || '',
-      exactImageUrl: a.url
-    }));
-
-    // Preserve all reference URLs and their design purpose.
-    const referenceInstructions = refs.map((url, i) => ({
-      number: i + 1,
-      exactImageUrl: url,
-      purpose: 'Visual design inspiration only. Do not copy.'
-    }));
-
-    const prompt = `Create a complete, original, responsive business website specification.
-
-Return valid JSON only.
-
-Required shape:
-{
-  "siteName":"",
-  "tagline":"",
-  "design":{
-    "style":"",
-    "colors":[],
-    "typography":"",
-    "layoutNotes":""
-  },
-  "navigation":[],
-  "pages":[{
-    "name":"",
-    "slug":"",
-    "sections":[{
-      "type":"hero|features|services|about|testimonials|gallery|faq|contact|cta|footer",
-      "heading":"",
-      "body":"",
-      "items":[],
-      "buttonText":"",
-      "buttonLink":"",
-      "imageUrl":"",
-      "imageAlt":""
-    }]
-  }],
-  "assets":[],
-  "seo":{
-    "title":"",
-    "description":"",
-    "keywords":[]
-  },
-  "businessData":{}
+function cleanText(value, max = 5000) {
+  return typeof value === 'string'
+    ? value.trim().slice(0, max)
+    : '';
 }
 
-BUSINESS BRIEF:
-${JSON.stringify(d)}
+function validateStorageUrl(value, uid, folder) {
+  if (typeof value !== 'string' || !value) return false;
 
-CUSTOMER BUSINESS IMAGES:
-${JSON.stringify(assetInstructions)}
+  try {
+    const url = new URL(value);
 
-DESIGN REFERENCE IMAGES:
-${JSON.stringify(referenceInstructions)}
+    if (
+      url.hostname !== 'firebasestorage.googleapis.com' &&
+      url.hostname !== 'storage.googleapis.com'
+    ) return false;
 
-IMPORTANT RULES:
-1. Use customer business image URLs exactly as supplied.
-2. Never invent, modify or replace customer image URLs.
-3. Respect every image's specified placement.
-4. Use the supplied image descriptions and notes.
-5. Reference images are design inspiration only.
-6. Do not copy reference websites or their content.
-7. Create original layouts and business-specific content.
-8. Return every requested page.
-9. Do not omit supplied business assets from the website specification.
-10. Return valid JSON without Markdown fences.`;
+    const path = decodeURIComponent(url.pathname);
 
-    // Groq Qwen accepts a maximum of three images per request.
-    // Business images receive visual priority; reference images
-    // use any remaining visual slots.
-    const visualInputs = [
-      ...assets.map((a, i) => ({
-        label: `Business image ${i + 1}: ${a.name || 'Customer image'}`,
-        url: a.url
-      })),
-      ...refs.map((url, i) => ({
-        label: `Design reference ${i + 1}`,
-        url
+    return path.includes(`/users/${uid}/${folder}/`);
+  } catch {
+    return false;
+  }
+}
+
+function validateSiteSpec(spec) {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+    throw new Error('The AI returned an invalid website specification.');
+  }
+
+  if (!Array.isArray(spec.pages) || !spec.pages.length) {
+    throw new Error('The AI did not generate any website pages.');
+  }
+
+  const allowedTypes = [
+    'hero', 'features', 'services', 'about',
+    'testimonials', 'gallery', 'faq',
+    'contact', 'cta', 'footer'
+  ];
+
+  const pages = spec.pages.slice(0, 10).map((page, index) => ({
+    name: cleanText(page?.name, 100) || `Page ${index + 1}`,
+    slug: index === 0
+      ? 'index'
+      : cleanText(page?.slug, 80)
+          .toLowerCase()
+          .replace(/[^a-z0-9-]/g, '-') || `page-${index + 1}`,
+    sections: (Array.isArray(page?.sections) ? page.sections : [])
+      .slice(0, 30)
+      .map(section => ({
+        type: allowedTypes.includes(section?.type)
+          ? section.type
+          : 'features',
+        heading: cleanText(section?.heading, 250),
+        body: cleanText(section?.body, 5000),
+        items: Array.isArray(section?.items)
+          ? section.items.slice(0, 20).map(item => {
+              if (typeof item === 'string') {
+                return cleanText(item, 500);
+              }
+
+              if (item && typeof item === 'object') {
+                return {
+                  title: cleanText(item.title, 200),
+                  description: cleanText(item.description, 1000),
+                  imageUrl: cleanText(item.imageUrl, 2000),
+                  imageAlt: cleanText(item.imageAlt, 200)
+                };
+              }
+
+              return '';
+            })
+          : [],
+        buttonText: cleanText(section?.buttonText, 100),
+        buttonLink: cleanText(section?.buttonLink, 500),
+        imageUrl: cleanText(section?.imageUrl, 2000),
+        imageAlt: cleanText(section?.imageAlt, 200)
       }))
-    ].slice(0, 3);
+  }));
+
+  if (new Set(pages.map(page => page.slug)).size !== pages.length) {
+    throw new Error('The AI generated duplicate page addresses. Please try again.');
+  }
+
+  const colors = Array.isArray(spec.design?.colors)
+    ? spec.design.colors.slice(0, 8).map(color => cleanText(color, 50))
+    : [];
+
+  return {
+    siteName: cleanText(spec.siteName, 150),
+    tagline: cleanText(spec.tagline, 300),
+    design: {
+      style: cleanText(spec.design?.style, 200),
+      colors,
+      typography: cleanText(spec.design?.typography, 200),
+      layoutNotes: cleanText(spec.design?.layoutNotes, 1000)
+    },
+    navigation: Array.isArray(spec.navigation)
+      ? spec.navigation.slice(0, 12).map(item => ({
+          label: cleanText(item?.label, 100),
+          link: cleanText(item?.link, 300)
+        }))
+      : [],
+    pages,
+    assets: [],
+    seo: {
+      title: cleanText(spec.seo?.title, 200),
+      description: cleanText(spec.seo?.description, 500),
+      keywords: Array.isArray(spec.seo?.keywords)
+        ? spec.seo.keywords.slice(0, 20).map(k => cleanText(k, 80))
+        : []
+    },
+    businessData: {}
+  };
+}
+
+export default async function handler(event) {
+  try {
+    if (event.httpMethod && event.httpMethod !== 'POST') {
+      return json(405, { error: 'Method not allowed.' });
+    }
+
+    const user = await userFrom(event);
+    const data = parse(event);
+
+    const businessName = cleanText(data.businessName, 150);
+    const category = cleanText(data.category, 150);
+    const description = cleanText(data.description, 5000);
+
+    if (!businessName || !category || !description) {
+      return json(400, {
+        error: 'Business name, category and description are required.'
+      });
+    }
+
+    const { db } = admin();
+
+    const userSnapshot = await db.collection('users')
+      .doc(user.uid).get();
+
+    const plan = planOf(userSnapshot.data()?.plan);
+    const referenceLimit = plans[plan].referenceImages;
+
+    const referenceUrls = Array.isArray(data.referenceImageUrls)
+      ? data.referenceImageUrls
+      : [];
+
+    const assets = Array.isArray(data.assets)
+      ? data.assets
+      : [];
+
+    if (referenceUrls.length > referenceLimit) {
+      return json(403, {
+        error: `Your ${plan} plan allows up to ${referenceLimit} reference images.`
+      });
+    }
+
+    if (assets.length > MAX_ASSETS) {
+      return json(400, {
+        error: `Maximum ${MAX_ASSETS} business assets allowed.`
+      });
+    }
+
+    for (const url of referenceUrls) {
+      if (!validateStorageUrl(url, user.uid, 'references')) {
+        return json(400, { error: 'Invalid reference image URL.' });
+      }
+    }
+
+    const cleanAssets = [];
+
+    for (const asset of assets) {
+      if (!asset || typeof asset !== 'object') continue;
+
+      const url = cleanText(asset.url, 2000);
+
+      if (!validateStorageUrl(url, user.uid, 'assets')) {
+        return json(400, { error: 'Invalid business asset URL.' });
+      }
+
+      cleanAssets.push({
+        name: cleanText(asset.name, 150),
+        collection: cleanText(asset.collection, 100),
+        placement: cleanText(asset.placement, 150),
+        description: cleanText(asset.description, 1000),
+        notes: cleanText(asset.notes, 1000),
+        url
+      });
+    }
+
+    const questionnaire = data.questionnaire &&
+      typeof data.questionnaire === 'object'
+      ? data.questionnaire
+      : {};
+
+    const additionalInstructions = cleanText(
+      data.additionalInstructions ||
+      data.instructions ||
+      data.prompt,
+      5000
+    );
+
+    const requestedPages = Array.isArray(data.pages)
+      ? data.pages.slice(0, 10)
+      : [];
+
+    const assetInstructions = cleanAssets.map(asset => ({
+      name: asset.name,
+      placement: asset.placement,
+      description: asset.description,
+      notes: asset.notes,
+      exactImageUrl: asset.url
+    }));
+
+    const referenceInstructions = referenceUrls.map(url => ({
+      exactImageUrl: url,
+      purpose: 'Use as design inspiration, not as content to copy.'
+    }));
+
+    const systemPrompt = `
+You are GOLU, a professional custom website generator.
+
+Create a complete, attractive, responsive business website specification.
+
+Return ONLY valid JSON using this structure:
+
+{
+  "siteName": "",
+  "tagline": "",
+  "design": {
+    "style": "",
+    "colors": ["#ffffff", "#111111"],
+    "typography": "",
+    "layoutNotes": ""
+  },
+  "navigation": [
+    {"label": "Home", "link": "/"}
+  ],
+  "pages": [
+    {
+      "name": "Home",
+      "slug": "index",
+      "sections": [
+        {
+          "type": "hero",
+          "heading": "",
+          "body": "",
+          "items": [],
+          "buttonText": "",
+          "buttonLink": "",
+          "imageUrl": "",
+          "imageAlt": ""
+        }
+      ]
+    }
+  ],
+  "assets": [],
+  "seo": {
+    "title": "",
+    "description": "",
+    "keywords": []
+  },
+  "businessData": {}
+}
+
+Allowed section types:
+hero, features, services, about, testimonials,
+gallery, faq, contact, cta, footer.
+
+Rules:
+- Create real website copy, not design instructions.
+- First page must be the homepage with slug "index".
+- Make the design professional and visually consistent.
+- Use suitable colors, spacing and typography.
+- Create mobile-friendly content and layouts.
+- Use business assets at their exact supplied URLs.
+- Respect each asset's requested placement.
+- Reference images are inspiration only.
+- Do not invent testimonials, customer names, statistics,
+  awards, certifications, experience or guarantees.
+- Do not invent contact information.
+- Omit unsupported claims.
+- Use structured objects for service and feature cards.
+- FAQ entries should use title and description.
+- Do not return explanations outside JSON.
+`;
+
+    const brief = {
+      businessName,
+      category,
+      description,
+      questionnaire,
+      requestedPages,
+      additionalInstructions,
+      businessAssets: assetInstructions,
+      referenceImages: referenceInstructions
+    };
+
+    const imageInputs = [
+      ...cleanAssets.map(asset => asset.url),
+      ...referenceUrls
+    ].slice(0, MAX_IMAGE_INPUTS);
 
     const content = [
-      { type: 'text', text: prompt }
+      {
+        type: 'text',
+        text: JSON.stringify(brief)
+      },
+      ...imageInputs.map(url => ({
+        type: 'image_url',
+        image_url: { url }
+      }))
     ];
 
-    for (const item of visualInputs) {
-      content.push({
-        type: 'text',
-        text: item.label
-      });
-
-      content.push({
-        type: 'image_url',
-        image_url: { url: item.url }
-      });
-    }
-
     const raw = await kimi([
-      {
-        role: 'system',
-        content:
-          'You are GOLU, a senior website designer and coding assistant. Produce complete, original, responsive website specifications. Return valid JSON only.'
-      },
-      {
-        role: 'user',
-        content
-      }
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content }
     ]);
 
-    const siteSpec = safeJson(raw);
+    const siteSpec = validateSiteSpec(safeJson(raw));
 
-    if (!Array.isArray(siteSpec.pages) || !siteSpec.pages.length) {
-      throw new Error(
-        'AI returned an incomplete website. Please try again.'
-      );
-    }
+    siteSpec.assets = cleanAssets;
 
-    const usage = await consume(u.uid, 'generations');
+    siteSpec.businessData = {
+      businessName,
+      category,
+      description
+    };
 
-    const ref = db.collection('projects').doc();
+    const projectRef = db.collection('projects').doc();
 
-    await ref.set({
-      uid: u.uid,
-      name: d.businessName,
-      business: d,
+    // Build and save the actual website.
+    const websiteFiles = renderWebsite(siteSpec);
+
+    const siteFiles = await saveSiteFiles(
+      user.uid,
+      projectRef.id,
+      websiteFiles
+    );
+
+    // Charge after successful generation and file storage.
+    const usage = await consume(user.uid, 'generations', 1);
+
+    await projectRef.set({
+      uid: user.uid,
+      name: businessName,
+      businessName,
+      category,
       siteSpec,
+      siteFiles,
       status: 'draft',
-      createdAt: new Date(),
-      updatedAt: new Date()
+      createdAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+      generationModel: 'qwen/qwen3.8-27b'
     });
 
     return json(200, {
-      ok: true,
-      projectId: ref.id,
+      success: true,
+      projectId: projectRef.id,
       siteSpec,
+      siteFiles,
       usage
     });
 
-  } catch (e) {
-    console.error('Website generation error:', e);
+  } catch (error) {
+    console.error('GOLU generation error:', error);
 
-    return json(e.statusCode || 500, {
-      error: e.message || 'Generation failed.'
+    return json(error.statusCode || 500, {
+      error: error.message || 'Website generation failed.',
+      ...(error.retryAfter ? { retryAfter: error.retryAfter } : {})
     });
   }
 }

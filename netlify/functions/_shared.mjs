@@ -2,6 +2,7 @@
 import { initializeApp, cert, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { getStorage } from 'firebase-admin/storage';
 
 const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 const GROQ_MODEL = 'qwen/qwen3.8-27b';
@@ -16,7 +17,13 @@ export function admin() {
       );
     }
 
-    const service = JSON.parse(raw);
+    let service;
+
+    try {
+      service = JSON.parse(raw);
+    } catch {
+      throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON is invalid JSON.');
+    }
 
     initializeApp({
       credential: cert(service),
@@ -27,17 +34,21 @@ export function admin() {
   }
 
   return {
-    auth: getAuth(),
-    db: getFirestore()
-  };
+  auth: getAuth(),
+  db: getFirestore(),
+  storage: getStorage().bucket()
+};
 }
 
 export async function userFrom(event) {
-  const headers = event.headers || {};
+  const headers = event?.headers || {};
+
   const authorization =
     typeof headers.get === 'function'
       ? headers.get('authorization') || ''
-      : headers.authorization || headers.Authorization || '';
+      : headers.authorization ||
+        headers.Authorization ||
+        '';
 
   if (!authorization.startsWith('Bearer ')) {
     throw Object.assign(
@@ -46,16 +57,24 @@ export async function userFrom(event) {
     );
   }
 
-  return admin().auth.verifyIdToken(
-    authorization.slice(7)
-  );
+  try {
+    return await admin().auth.verifyIdToken(
+      authorization.slice(7)
+    );
+  } catch {
+    throw Object.assign(
+      new Error('Your session is invalid or expired. Please sign in again.'),
+      { statusCode: 401 }
+    );
+  }
 }
 
-export const json = (statusCode, body) =>
+export const json = (statusCode, body, extraHeaders = {}) =>
   Response.json(body, {
     status: statusCode,
     headers: {
-      'cache-control': 'no-store'
+      'cache-control': 'no-store',
+      ...extraHeaders
     }
   });
 
@@ -79,6 +98,14 @@ export const planOf = value =>
   value === 'pro' ? 'pro' : 'basic';
 
 export async function consume(uid, kind, amount = 1) {
+  if (!['changes', 'generations'].includes(kind)) {
+    throw new Error('Invalid usage category.');
+  }
+
+  if (!Number.isInteger(amount) || amount < 1) {
+    throw new Error('Invalid usage amount.');
+  }
+
   const { db } = admin();
 
   const month = new Date().toISOString().slice(0, 7);
@@ -90,19 +117,23 @@ export async function consume(uid, kind, amount = 1) {
     const userSnapshot = await transaction.get(userRef);
 
     const plan = planOf(userSnapshot.data()?.plan);
+    const limits = plans[plan];
 
     const limit =
       kind === 'changes'
-        ? plans[plan].monthlyChanges
-        : plans[plan].monthlyGenerations;
+        ? limits.monthlyChanges
+        : limits.monthlyGenerations;
 
     const used = Number(
       usageSnapshot.data()?.[kind] || 0
     );
 
     if (used + amount > limit) {
-      throw new Error(
-        `Monthly ${kind} allowance used. Your ${plan} plan allows ${limit} per month.`
+      throw Object.assign(
+        new Error(
+          `Monthly ${kind} allowance used. Your ${plan} plan allows ${limit} per month.`
+        ),
+        { statusCode: 403 }
       );
     }
 
@@ -125,7 +156,7 @@ export async function consume(uid, kind, amount = 1) {
   });
 }
 
-// Kept as "kimi" so existing function imports remain compatible.
+// Existing function name retained for compatibility.
 export async function kimi(messages) {
   const apiKey = process.env.GROQ_API_KEY;
 
@@ -135,36 +166,62 @@ export async function kimi(messages) {
     );
   }
 
-  const response = await fetch(
-    `${GROQ_BASE_URL}/chat/completions`,
-    {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${apiKey}`,
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        messages,
-        max_completion_tokens: 12000,
-        reasoning_effort: 'low',
-        reasoning_format: 'hidden',
-        response_format: {
-          type: 'json_object'
+  let response;
+
+  try {
+    response = await fetch(
+      `${GROQ_BASE_URL}/chat/completions`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${apiKey}`,
+          'content-type': 'application/json'
         },
-        stream: false
-      })
-    }
-  );
+        body: JSON.stringify({
+          model: GROQ_MODEL,
+          messages,
+          max_completion_tokens: 12000,
+          reasoning_effort: 'low',
+          reasoning_format: 'hidden',
+          response_format: {
+            type: 'json_object'
+          },
+          stream: false
+        })
+      }
+    );
+  } catch {
+    throw Object.assign(
+      new Error('Unable to connect to the AI service. Please try again.'),
+      { statusCode: 503 }
+    );
+  }
 
   const data = await response.json().catch(() => ({}));
 
   if (!response.ok) {
-    console.error('Groq API error:', data);
+    console.error('Groq API error:', {
+      status: response.status,
+      error: data?.error
+    });
 
-    throw new Error(
+    const retryAfter =
+      response.headers.get('retry-after');
+
+    const message =
       data?.error?.message ||
-      `Groq request failed (${response.status})`
+      `Groq request failed (${response.status}).`;
+
+    throw Object.assign(
+      new Error(
+        response.status === 429
+          ? `${message} Please wait before trying again.`
+          : message
+      ),
+      {
+        statusCode: response.status === 429 ? 429 : 502,
+        retryAfter: retryAfter || null
+      }
     );
   }
 
@@ -172,17 +229,31 @@ export async function kimi(messages) {
     data?.choices?.[0]?.message?.content;
 
   if (typeof content !== 'string' || !content.trim()) {
-    throw new Error('Groq returned an empty response.');
+    throw Object.assign(
+      new Error('The AI returned an empty response. Please try again.'),
+      { statusCode: 502 }
+    );
   }
 
   return content;
 }
 
 export function safeJson(raw) {
-  return JSON.parse(
-    raw
-      .replace(/^```(?:json)?/i, '')
-      .replace(/```$/, '')
-      .trim()
-  );
+  if (typeof raw !== 'string') {
+    throw new Error('AI returned an invalid response.');
+  }
+
+  const cleaned = raw
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/\s*```$/, '')
+    .trim();
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    throw Object.assign(
+      new Error('AI returned invalid JSON. Please try again.'),
+      { statusCode: 502 }
+    );
+  }
 }
